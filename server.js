@@ -2,7 +2,7 @@ const net = require('net');
 
 const TCP_PORT = 5000;
 const HOST = '0.0.0.0';
-const VERSION = '0.7.2';
+const VERSION = '0.7';
 const SPAWN_X = 38;
 const SPAWN_Y = 34;
 
@@ -388,11 +388,12 @@ const server = net.createServer((socket) => {
           const action = parts[0];
           const sourceId = parts[1];
           const targetId = parts[2];
+          const fieldEffect = parts[3] || 'INDOOR';
           const sourceClient = clients.get(sourceId);
           if (sourceClient && sourceClient.socket !== socket) continue;
-          const sourceName = parts[3] || (sourceClient ? sourceClient.name : sourceId);
+          const sourceName = sourceClient ? sourceClient.name : sourceId;
           const targetClient = clients.get(targetId);
-          const targetName = parts[4] || (targetClient ? targetClient.name : targetId);
+          const targetName = targetClient ? targetClient.name : targetId;
 
           if (sourceClient && targetClient && sourceClient.roomId !== targetClient.roomId) {
             console.log(`REJECT REQUEST: Room mismatch between ${sourceId} and ${targetId}`);
@@ -402,16 +403,17 @@ const server = net.createServer((socket) => {
           console.log(`REQUEST ${action} from ${sourceId} (${sourceName}) -> ${targetId} (${targetName})`);
 
           if (targetClient && targetClient.socket && !targetClient.socket.destroyed) {
-            send(targetClient.socket, `<ENL request=${action},${sourceId},${targetId},${sourceName},${targetName}>`);
+            send(targetClient.socket, `<ENL request=${action},${sourceId},${targetId},${fieldEffect}>`);
           } else {
             const sourceClient = clients.get(sourceId);
             if (sourceClient && sourceClient.socket && !sourceClient.socket.destroyed) {
-              send(sourceClient.socket, `<ENL request_response=decline,${action},${sourceId},${targetId},${targetName}>`);
+              send(sourceClient.socket, `<ENL request_response=decline,${action},${sourceId},${targetId},${sourceName},${targetName}>`);
             }
           }
         }
         continue;
       }
+
 
       // Trade message relay
       if (rawLine.startsWith('<ENL trade_msg=')) {
