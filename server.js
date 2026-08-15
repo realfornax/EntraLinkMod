@@ -2,7 +2,7 @@ const net = require('net');
 
 const TCP_PORT = 5000;
 const HOST = '0.0.0.0';
-const VERSION = '0.7';
+const VERSION = '0.7.2';
 const SPAWN_X = 38;
 const SPAWN_Y = 34;
 
@@ -413,7 +413,6 @@ const server = net.createServer((socket) => {
         }
         continue;
       }
-
 
       // Trade message relay
       if (rawLine.startsWith('<ENL trade_msg=')) {
