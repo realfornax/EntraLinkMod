@@ -2,7 +2,7 @@ const net = require('net');
 
 const TCP_PORT = 5000;
 const HOST = '0.0.0.0';
-const VERSION = '0.7.2';
+const VERSION = '0.7.3';
 const SPAWN_X = 38;
 const SPAWN_Y = 34;
 
@@ -388,7 +388,7 @@ const server = net.createServer((socket) => {
           const action = parts[0];
           const sourceId = parts[1];
           const targetId = parts[2];
-          const fieldEffect = parts[3] || 'INDOOR';
+          const restParams = parts.slice(3).join(',');
           const sourceClient = clients.get(sourceId);
           if (sourceClient && sourceClient.socket !== socket) continue;
           const sourceName = sourceClient ? sourceClient.name : sourceId;
@@ -403,7 +403,7 @@ const server = net.createServer((socket) => {
           console.log(`REQUEST ${action} from ${sourceId} (${sourceName}) -> ${targetId} (${targetName})`);
 
           if (targetClient && targetClient.socket && !targetClient.socket.destroyed) {
-            send(targetClient.socket, `<ENL request=${action},${sourceId},${targetId},${fieldEffect}>`);
+            send(targetClient.socket, `<ENL request=${action},${sourceId},${targetId}${restParams ? ',' + restParams : ''}>`);
           } else {
             const sourceClient = clients.get(sourceId);
             if (sourceClient && sourceClient.socket && !sourceClient.socket.destroyed) {
