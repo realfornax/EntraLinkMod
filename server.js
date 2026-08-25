@@ -521,6 +521,15 @@ const server = net.createServer((socket) => {
         continue;
       }
 
+      // Co-Op session messages relay
+      if (rawLine.startsWith('<ENL coop_')) {
+        const client = clients.get(socket.clientId);
+        if (client && client.roomId) {
+          broadcast(client.roomId, rawLine, socket);
+        }
+        continue;
+      }
+
       // Graceful departure
       if (rawLine.startsWith('<ENL left=')) {
         const inner = rawLine.slice('<ENL left='.length, -1);
