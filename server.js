@@ -1,16 +1,16 @@
 const net = require('net');
+const { StringDecoder } = require('node:string_decoder');
 
 const TCP_PORT = 5000;
 const HOST = '0.0.0.0';
-const VERSION = '0.7.3';
+const VERSION = '0.8.2';
 const SPAWN_X = 38;
 const SPAWN_Y = 34;
 
+// Maximum inbound buffer size before the connection is dropped (matches the client's 16MB read-buffer cap)
+const MAX_PAYLOAD = 16777216;
 // Connected clients
 const clients = new Map(); // clientId -> { socket, name, x, y, direction, graphic, roomId, ready, joinedAt }
-
-// Shared battle RNG seeds
-const battleSeeds = new Map(); // battleId -> Map(turn -> seed)
 
 // Default spawn coordinates
 function chooseSpawn() {
@@ -19,9 +19,14 @@ function chooseSpawn() {
 
 // Send message to client
 function send(socket, message) {
-  if (socket && !socket.destroyed) {
-    socket.write(message + '\n');
+  if (!socket || socket.destroyed) return;
+
+  const line = message + '\n';
+  if (socket.writableLength + Buffer.byteLength(line, 'utf8') > MAX_PAYLOAD) {
+    socket.destroy();
+    return;
   }
+  socket.write(line);
 }
 
 // Disconnect duplicate session
@@ -97,18 +102,11 @@ function parseKeyValuePayload(payload) {
   };
 }
 
-// Clean up battle seeds
-function cleanupBattleSeeds(clientId) {
-  for (const battleId of battleSeeds.keys()) {
-    if (battleId.split('-').includes(clientId)) {
-      battleSeeds.delete(battleId);
-    }
-  }
-}
-
 // TCP Server
 const server = net.createServer((socket) => {
   socket.setNoDelay(true);
+  socket.setKeepAlive(true, 10000);
+  const decoder = new StringDecoder('utf8');
   socket.buffer = '';
   socket.clientId = null;
   socket.clientVersion = null;
@@ -117,7 +115,15 @@ const server = net.createServer((socket) => {
 
   // Handle incoming data
   socket.on('data', (chunk) => {
-    socket.buffer += chunk.toString('utf8');
+    socket.buffer += decoder.write(chunk);
+
+    // Enforce the 16MB payload cap (matches the client) and drop abusive connections
+    if (Buffer.byteLength(socket.buffer, 'utf8') > MAX_PAYLOAD) {
+      console.log(`BUFFER OVERFLOW: Dropping connection for ${socket.clientId || 'unknown'}`);
+      socket.buffer = '';
+      socket.end();
+      return;
+    }
 
     // Split and process lines
     let newlineIndex = socket.buffer.indexOf('\n');
@@ -183,6 +189,7 @@ const server = net.createServer((socket) => {
         const spawn = chooseSpawn();
         const rawRoomId = info.roomId || '1';
         const versionRoomId = `${socket.clientGameVersion}_${rawRoomId}`;
+
         clients.set(info.clientId, {
           socket,
           name: info.name || info.clientId,
@@ -208,6 +215,7 @@ const server = net.createServer((socket) => {
         let client = clients.get(info.clientId);
         const rawRoomId = info.roomId || '1';
         const versionRoomId = `${socket.clientGameVersion}_${rawRoomId}`;
+
         if (client) {
           if (client.socket !== socket) {
             console.log(`DUPLICATE ID: Kicking old socket for ${info.clientId} (sync)`);
@@ -248,6 +256,35 @@ const server = net.createServer((socket) => {
           if (info.graphic) client.graphic = info.graphic;
           client.ready = true;
           broadcastMove(client.roomId, `<ENL move=${info.clientId},${client.name},${client.x},${client.y},${client.direction},${client.graphic || ''}>`, info.clientId);
+        }
+        continue;
+      }
+
+      // Player sync update (from existing players when new player joins)
+      if (rawLine.startsWith('<ENL sync_player=')) {
+        const prefixLen = '<ENL sync_player='.length;
+        const endLen = rawLine.endsWith('>') ? rawLine.length - 1 : rawLine.length;
+        const inner = rawLine.slice(prefixLen, endLen);
+        const parts = inner.split(',');
+        if (parts.length >= 6) {
+          const clientId = parts[0];
+          const name = parts[1];
+          const x = parseInt(parts[2], 10) || 0;
+          const y = parseInt(parts[3], 10) || 0;
+          const direction = parseInt(parts[4], 10) || 2;
+          const graphic = parts.slice(5).join(',');
+
+          const client = clients.get(clientId);
+          if (client && client.socket === socket) {
+            client.name = name || client.name;
+            client.x = x;
+            client.y = y;
+            client.direction = direction;
+            if (graphic) client.graphic = graphic;
+            if (client.ready) {
+              broadcastMove(client.roomId, `<ENL sync_player=${clientId},${client.name},${client.x},${client.y},${client.direction},${client.graphic}>`, clientId);
+            }
+          }
         }
         continue;
       }
@@ -350,13 +387,8 @@ const server = net.createServer((socket) => {
           const sourceId = parts[2];
           const targetId = parts[3];
 
-          if (response === 'accept' && (action === 'battle' || action === 'double_battle')) {
-            const battleId = [sourceId, targetId].sort().join('-');
-            battleSeeds.delete(battleId);
-          }
-
           const responderClient = clients.get(targetId);
-          if (responderClient && responderClient.socket !== socket) continue;
+          if (!responderClient || responderClient.socket !== socket) continue;
           const sourceClient = clients.get(sourceId);
 
           if (sourceClient && responderClient && sourceClient.roomId !== responderClient.roomId) {
@@ -390,13 +422,14 @@ const server = net.createServer((socket) => {
           const targetId = parts[2];
           const restParams = parts.slice(3).join(',');
           const sourceClient = clients.get(sourceId);
-          if (sourceClient && sourceClient.socket !== socket) continue;
+          if (!sourceClient || sourceClient.socket !== socket) continue;
           const sourceName = sourceClient ? sourceClient.name : sourceId;
           const targetClient = clients.get(targetId);
           const targetName = targetClient ? targetClient.name : targetId;
 
-          if (sourceClient && targetClient && sourceClient.roomId !== targetClient.roomId) {
+          if (targetClient && sourceClient.roomId !== targetClient.roomId) {
             console.log(`REJECT REQUEST: Room mismatch between ${sourceId} and ${targetId}`);
+            send(socket, `<ENL request_response=decline,${action},${sourceId},${targetId},${sourceName},${targetName}>`);
             continue;
           }
 
@@ -445,13 +478,19 @@ const server = net.createServer((socket) => {
         }
 
         const sourceClient = clients.get(sourceId);
-        if (sourceClient && sourceClient.socket !== socket) continue;
+        if (!sourceClient || sourceClient.socket !== socket) continue;
         const targetClient = clients.get(targetId);
 
         if (sourceClient && targetClient && sourceClient.roomId === targetClient.roomId) {
           console.log(`TRADE ${sourceId} (${sourceName}) -> ${targetId} (${targetName}): ${payload.substring(0, 40)}...`);
           if (targetClient.socket && !targetClient.socket.destroyed) {
             send(targetClient.socket, `<ENL trade_msg=${sourceId},${targetId},${sourceName},${targetName},${payload}>`);
+          } else if (sourceClient.socket && !sourceClient.socket.destroyed) {
+            send(sourceClient.socket, `<ENL trade_msg=${targetId},${sourceId},${targetName},${sourceName},<TRA dead>>`);
+          }
+        } else if (sourceClient && (!targetClient || !targetClient.socket || targetClient.socket.destroyed)) {
+          if (sourceClient.socket && !sourceClient.socket.destroyed) {
+            send(sourceClient.socket, `<ENL trade_msg=${targetId},${sourceId},${targetName || targetId},${sourceName},<TRA dead>>`);
           }
         }
         continue;
@@ -459,7 +498,9 @@ const server = net.createServer((socket) => {
 
       // Battle message relay
       if (rawLine.startsWith('<ENL battle_msg=')) {
-        const inner = rawLine.slice('<ENL battle_msg='.length, -1);
+        const prefixLen = '<ENL battle_msg='.length;
+        const endLen = rawLine.endsWith('>') ? rawLine.length - 1 : rawLine.length;
+        const inner = rawLine.slice(prefixLen, endLen);
         const firstComma = inner.indexOf(',');
         const secondComma = inner.indexOf(',', firstComma + 1);
         if (firstComma !== -1 && secondComma !== -1) {
@@ -468,31 +509,14 @@ const server = net.createServer((socket) => {
           const payload = inner.slice(secondComma + 1);
 
           const sourceClient = clients.get(sourceId);
-          if (sourceClient && sourceClient.socket !== socket) continue;
+          if (!sourceClient || sourceClient.socket !== socket) continue;
           const targetClient = clients.get(targetId);
 
           if (sourceClient && targetClient && sourceClient.roomId !== targetClient.roomId) continue;
-
-          if (payload.startsWith('<BAT seed turn=')) {
-            const turn = payload.slice('<BAT seed turn='.length, -1);
-            if (turn) {
-              const battleId = [sourceId, targetId].sort().join('-');
-
-              if (!battleSeeds.has(battleId)) {
-                battleSeeds.set(battleId, new Map());
-              }
-
-              const turnMap = battleSeeds.get(battleId);
-              if (!turnMap.has(turn)) {
-                turnMap.set(turn, Math.floor(Math.random() * 1000000));
-              }
-              send(socket, `<BAT seed=${turnMap.get(turn)}>`);
-            }
-            continue;
-          }
-
           if (targetClient && targetClient.socket && !targetClient.socket.destroyed) {
             send(targetClient.socket, `<ENL battle_msg=${sourceId},${targetId},${payload}>`);
+          } else if (sourceClient && sourceClient.socket && !sourceClient.socket.destroyed) {
+            send(sourceClient.socket, `<ENL battle_msg=${targetId},${sourceId},<BAT dead>>`);
           }
         }
         continue;
@@ -500,7 +524,9 @@ const server = net.createServer((socket) => {
 
       // Exchanged battle party sync
       if (rawLine.startsWith('<ENL battle_party=')) {
-        const inner = rawLine.slice('<ENL battle_party='.length, -1);
+        const prefixLen = '<ENL battle_party='.length;
+        const endLen = rawLine.endsWith('>') ? rawLine.length - 1 : rawLine.length;
+        const inner = rawLine.slice(prefixLen, endLen);
         const firstComma = inner.indexOf(',');
         const secondComma = inner.indexOf(',', firstComma + 1);
         if (firstComma !== -1 && secondComma !== -1) {
@@ -509,23 +535,16 @@ const server = net.createServer((socket) => {
           const payload = inner.slice(secondComma + 1);
 
           const sourceClient = clients.get(sourceId);
-          if (sourceClient && sourceClient.socket !== socket) continue;
+          if (!sourceClient || sourceClient.socket !== socket) continue;
           const targetClient = clients.get(targetId);
 
           if (sourceClient && targetClient && sourceClient.roomId !== targetClient.roomId) continue;
 
           if (targetClient && targetClient.socket && !targetClient.socket.destroyed) {
             send(targetClient.socket, `<ENL battle_party=${sourceId},${targetId},${payload}>`);
+          } else if (sourceClient && sourceClient.socket && !sourceClient.socket.destroyed) {
+            send(sourceClient.socket, `<ENL battle_party=${targetId},${sourceId},CANCEL>`);
           }
-        }
-        continue;
-      }
-
-      // Co-Op session messages relay
-      if (rawLine.startsWith('<ENL coop_')) {
-        const client = clients.get(socket.clientId);
-        if (client && client.roomId) {
-          broadcast(client.roomId, rawLine, socket);
         }
         continue;
       }
@@ -538,7 +557,6 @@ const server = net.createServer((socket) => {
         if (client && client.socket !== socket) continue;
         const name = info.name || (client ? client.name : info.clientId);
         const roomId = client ? client.roomId : '1';
-        cleanupBattleSeeds(info.clientId);
         clients.delete(info.clientId);
         console.log(`LEFT ${info.clientId} (${name}) in room ${roomId}`);
         broadcast(roomId, `<ENL left=${info.clientId},${name}>`, socket);
@@ -551,7 +569,6 @@ const server = net.createServer((socket) => {
   // Handle socket close
   socket.on('close', () => {
     if (socket.clientId) {
-      cleanupBattleSeeds(socket.clientId);
       if (clients.has(socket.clientId)) {
         const client = clients.get(socket.clientId);
         if (client.socket === socket) {
@@ -564,9 +581,7 @@ const server = net.createServer((socket) => {
     }
   });
 
-  socket.on('error', (err) => {
-    console.error(`Socket error for client ${socket.clientId || 'unknown'}:`, err.message);
-  });
+  socket.on('error', () => {});
 });
 
 server.listen(TCP_PORT, HOST, () => {
